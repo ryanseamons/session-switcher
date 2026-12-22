@@ -256,7 +256,10 @@ async function openChatView(id, { key = null, provider = null, keepRead = false 
   // When it catches up on a chat you're reading higher up in, you stay where you were; otherwise it opens at the end.
   const readAt = keepRead ? CV.readAt : null;
   Object.assign(CV, { readAt, id, key, inRepo: false, info: null, items: [], queue: queueFor(id), cursor: null, live: '', status: '', pending: new Map(), busy: false, startedAt: 0, loading: true, error: null, readOnly: null, sending: false, replaying: null });
-  CV.to = toFor(id); partnerReset();
+  // Old group selections should not silently fan out the next message.
+  const target = toFor(id);
+  CV.to = ['both', 'parallel'].includes(target) ? 'chat' : target;
+  partnerReset();
   CV.progressAt = 0; CV.lastStep = null;
   resetComposer();
   restoreAttachments(id);
@@ -868,7 +871,17 @@ function composerHtml({ fresh = false } = {}) {
 const MD = prov => S.models?.[prov] || null;
 const modelsFor = prov => (MD(prov) ? [...MD(prov).models, ...MD(prov).more] : local.get(`models:${prov}`, []));
 const effortsFor = prov => (MD(prov) && MD(prov).efforts) || local.get(`efforts:${prov}`, prov === 'gemini' ? [] : prov === 'claude' ? ['low', 'medium', 'high', 'xhigh', 'max'] : ['low', 'medium', 'high', 'xhigh']);
-function loadModels() { if (S.models || loadModels.p) return loadModels.p; loadModels.p = api('/api/lite/models').then(j => { S.models = j; if (S.view === 'newchat') paintNewChat(); else if (S.view === 'chat') paintBar(); }).catch(() => {}); return loadModels.p; }
+// Recheck the server's cached catalog in long-lived tabs, including installed phone apps.
+function loadModels() {
+  if (loadModels.p) return loadModels.p;
+  if (S.models && Date.now() - loadModels.at < 60e3) return;
+  loadModels.p = api('/api/lite/models').then(j => {
+    S.models = j; loadModels.at = Date.now();
+    if (S.view === 'newchat') paintNewChat();
+    else if (S.view === 'chat') paintBar();
+  }).catch(() => {}).finally(() => { loadModels.p = null; });
+  return loadModels.p;
+}
 const defaultReplyModel = prov => S.modelDefaults?.[prov] || MD(prov)?.defaultValue || null;
 const selectedReplyModel = (prov, fresh = false) => {
   const info = fresh ? null : prov === provNow() ? CV.info : prov === replyProv() ? replyTarget().info : null;
@@ -920,7 +933,7 @@ async function changeReply(p, changes = {}, fromSend = false) {
   if (switchingChat || (CV.sending && !fromSend)) return toast('One moment: the chat is connecting.');
   const id = CV.id, seq = openSeq;
   const crewTo = ['both', 'parallel'].includes(CV.to) ? CV.to : null;
-  const keepBoth = !!crewTo && p === provNow() && ['model', 'effort', 'fast'].some(k => k in changes);
+  const keepBoth = !!crewTo && p === provNow() && !changes.model && ('effort' in changes || 'fast' in changes);
   switchingChat = id;
   toast('Connecting…');
   try {
@@ -974,6 +987,13 @@ async function changeReply(p, changes = {}, fromSend = false) {
       await waitReadyFor(info.key);
     }
     const modelChanges = { ...changes }; delete modelChanges.account;
+    // An older Claude process can still resolve the alias to its previous release.
+    if (p === 'claude' && ['opus', 'sonnet'].includes(changes.model)) {
+      const live = MD(p)?.models.find(m => m.value === changes.model);
+      const running = info.models?.find(m => m.value === changes.model);
+      const version = live?.label.match(/^(?:Opus|Sonnet) (\d+)\.(\d+)$/);
+      if (version && running && running.label !== live.label) modelChanges.model = `claude-${changes.model}-${version[1]}-${version[2]}`;
+    }
     if (Object.keys(modelChanges).length) Object.assign(info, await api('/api/chat/model', { key: info.key, ...modelChanges }));
     if (changes.model) {
       S.modelDefaults = { ...S.modelDefaults, [p]: info.model || changes.model };
@@ -1006,7 +1026,22 @@ async function applyReplyPlan() {
   return true;
 }
 const prettyModel = m => String(m).replace(/^claude-/, '').replace(/-(\d)-(\d)/, ' $1.$2').replace(/\[1m\]$/, ' 1M').replace(/^(\w)/, c => c.toUpperCase());
-const modelLabel = (prov, v) => { const base = String(v).replace(/\[1m\]$/, ''); const m = modelsFor(prov).find(x => x.value === v || x.value === base); return m ? `${m.label}${/\[1m\]$/.test(v) ? ' 1M' : ''}` : prettyModel(v); };
+// Gemini's effort is part of its model's id (gemini-4-neon-high). Lite shows one entry per Gemini model and puts the
+// level in the effort menu, as with Claude and ChatGPT; the full id is what's chosen and sent.
+const GEM_LEVELS = ['low', 'medium', 'high', 'xhigh'];
+const gemSplit = id => { const m = /^(.*)-(low|medium|high|xhigh)$/.exec(String(id || '')); return m ? { base: m[1], level: m[2] } : { base: String(id || ''), level: null }; };
+const gemAll = () => MD('gemini') ? modelsFor('gemini') : (replyProv() === 'gemini' && replyTarget().info?.models) || [];
+const gemLevels = base => gemAll().map(m => gemSplit(m.value)).filter(x => x.base === base && x.level).map(x => x.level).sort((a, b) => GEM_LEVELS.indexOf(a) - GEM_LEVELS.indexOf(b));
+const gemId = (base, level) => { const ls = gemLevels(base); if (!ls.length) return base; return `${base}-${ls.includes(level) ? level : ls.includes('high') ? 'high' : ls[ls.length - 1]}`; };
+const gemPlain = label => String(label || '').replace(/\s*\((Low|Medium|High|XHigh)\)\s*$/, '');
+// Show the model an active Claude chat resolved, even when the catalog has moved on.
+function displayedModel(prov, fresh, info) {
+  const value = selectedReplyModel(prov, fresh);
+  if (prov === 'claude' && ['opus', 'sonnet'].includes(value) && info?.resolvedModel?.startsWith('claude-' + value + '-')) return info.resolvedModel;
+  return value;
+}
+const modelLabel = (prov, v) => {
+  if (prov === 'gemini' && gemSplit(v).level) { const m = gemAll().find(x => x.value === v); if (m) return gemPlain(m.label); } const base = String(v).replace(/\[1m\]$/, ''); const m = modelsFor(prov).find(x => x.value === v || x.value === base); return m ? `${m.label}${/\[1m\]$/.test(v) ? ' 1M' : ''}` : prettyModel(v); };
 const cap = s => (s ? s[0].toUpperCase() + s.slice(1) : s);
 // While it works: Enter queues for after the reply, ⌘↵ steers the current work (no setting, no menu).
 const followUpDelivery = () => 'queue';
@@ -1015,16 +1050,16 @@ function toolsHtml({ fresh }) {
   const prov = replyProv();
   const info = fresh ? null : replyTarget().info;
   const own = fresh || prov === provNow();
-  const model = selectedReplyModel(prov, fresh);
-  const effort = (info && info.effort) || (own && COMP.effort) || null;
+  const model = displayedModel(prov, fresh, info);
+  const effort = prov === 'gemini' ? gemSplit(model).level : (info && info.effort) || (own && COMP.effort) || null;
   const md0 = MD(prov);
   const busy = !fresh && replyBusy();
   const delivery = followUpDelivery();
   const sendLabel = fresh ? 'Start' : busy ? delivery === 'steer' ? 'Steer now' : 'Queue' : 'Send';
   const sendHint = `${sendLabel}${TOUCH() ? '' : ' (Enter)'}${busy && !TOUCH() ? ` · ${sendShortcut()} to steer` : ''}`;
   return `<button type="button" class="iconbtn att-btn" data-attach="1" aria-label="Add images or files" title="Add images or files (or paste, or drop)">+</button>
-    <button type="button" class="model${!fresh && CV.to && CV.to !== 'chat' ? ' to-on' : ''}" data-barmodel="1" aria-haspopup="menu" title="Model, and who answers">${esc((model ? modelLabel(prov, model) : md0 && md0.defaultModel ? md0.defaultModel : 'Model'))}${!fresh && CV.to === 'parallel' ? ` ⇉ ${esc(toName('both'))}` : !fresh && CV.to === 'both' ? ` + ${esc(crewKindsLite().length > 1 ? 'All' : partnerName())}` : ''}${prov === 'codex' && ((info && info.fast) || (!info && COMP.fast)) ? ' ⚡' : ''}<span>▾</span></button>
-    ${prov !== 'gemini' || effortsFor(prov).length ? `<button type="button" class="model" data-bareffort="1" aria-haspopup="menu" title="Effort">${esc(effort ? cap(effort) : md0 && md0.defaultEffort ? cap(md0.defaultEffort) : 'Auto effort')}<span>▾</span></button>` : ''}
+    <button type="button" class="model${!fresh && CV.to && CV.to !== 'chat' ? ' to-on' : ''}" data-barmodel="1" aria-haspopup="menu" title="Choose model">${esc((model ? modelLabel(prov, model) : md0 && md0.defaultModel ? md0.defaultModel : 'Model'))}${!fresh && CV.to === 'parallel' ? ` ⇉ ${esc(toName('both'))}` : !fresh && CV.to === 'both' ? ` + ${esc(crewKindsLite().length > 1 ? 'All' : partnerName())}` : ''}${prov === 'codex' && ((info && info.fast) || (!info && COMP.fast)) ? ' ⚡' : ''}<span>▾</span></button>
+    ${(prov === 'gemini' ? gemLevels(gemSplit(model).base).length : effortsFor(prov).length) ? `<button type="button" class="model" data-bareffort="1" aria-haspopup="menu" title="Effort">${esc(effort ? cap(effort) : md0 && md0.defaultEffort ? cap(md0.defaultEffort) : 'Auto effort')}<span>▾</span></button>` : ''}
     <span class="bar-hint" id="barHint"></span>
     <button type="button" class="iconbtn gear" data-chatsettings="1" aria-label="Conversation settings" title="Conversation settings">${IC.gear}</button>
     ${busy ? '<button type="button" class="iconbtn stop-sm" data-stopchat="1" aria-label="Stop (⌘.)" title="Stop (⌘.)">■</button>' : ''}
@@ -1440,61 +1475,75 @@ function keepDialog() {
     } catch (x) { fail(x); }
   };
 }
-// One list of every model you have, grouped by who runs it. In New chat, picking one also picks
-// the plan (your use-next Claude or ChatGPT plan, or Ollama). In a chat, the same provider's models
-// switch in place; Claude and Codex answer in the same chat through its partners.
+// A model picks the provider for a new chat or the assistant for the next reply.
 const PROVS = [['claude', 'Claude'], ['codex', 'ChatGPT'], ['ollama', 'Ollama'], ['gemini', 'Gemini']];
 const provName = p => (PROVS.find(x => x[0] === p) || [p, p === 'gemini' ? 'Gemini' : p])[1];
 const hasProv = p => (p === 'gemini' ? !!S.gemini : p === 'claude' ? plans().some(x => x.family === 'claude' && !x.broken) : p === 'codex' ? plans().some(x => x.family === 'chatgpt' && !x.broken) : plans().some(x => x.family === 'ollama' && !x.broken));
-// The models offered (Ryan's picks): five Claude models, and the current GPT ones (not GPT-5.6 or
-// the older GPT-6 Sol). Ollama lists whatever is pulled.
-const CLAUDE_PICKS = ['opus', 'fable', 'sonnet', 'haiku', 'claude-opus-4-8'];
-const CLAUDE_NAMES = { opus: 'Opus 5.5', fable: 'Fable 5.1', sonnet: 'Sonnet 5.5', haiku: 'Haiku 5.5', 'claude-opus-4-8': 'Opus 4.8' };
-function offered(p, list) {
-  if (p === 'claude') return CLAUDE_PICKS.map(v => ({ value: v, ...(list.find(m => m.value === v) || {}), label: CLAUDE_NAMES[v] }));
-  if (p === 'codex') return list.filter(m => !/^gpt-5\.6/.test(m.value) && m.value !== 'gpt-6-sol');
-  return list;
-}
+// One stable order across providers. Use the Mac's catalog first: running chats
+// can still have the alias labels they received before a CLI upgrade.
+const MODEL_SHORTLIST = [
+  ['claude', 'opus'], ['gemini', 'gemini-4-neon', 'Neon'], ['codex', 'gpt-6.3-astra', 'Astra 6.3'],
+  ['claude', 'sonnet'], ['codex', 'gpt-6.2-sol', 'Sol 6.2'],
+];
 function modelMenu(anchor) {
-  const prov = replyProv();
-  const inChat = S.view === 'chat';
+  const prov = replyProv(), inChat = S.view === 'chat';
   const info = inChat ? replyTarget().info : null;
-  const running = info && info.key;
-  const cur = selectedReplyModel(prov, !inChat);
-  if (!S.models) { loadModels().then(() => modelMenu(anchor)); return toast('Reading the models…'); }
-  const item = (p, m) => `<button class="mm" data-v="${esc(p)}|${esc(m.value)}" role="menuitemradio" aria-checked="${p === prov && m.value === cur}" title="${esc(m.note || '')}"><span class="mm-name">${esc(String(m.label || prettyModel(m.value)).replace(/:cloud$/, ""))}</span>${m.note && m.note !== 'In Ollama' ? `<span class="mm-note">${esc(m.note.replace(/^[^·]*· /, ''))}</span>` : ''}</button>`;
-  const group = p => {
-    const md0 = MD(p); if ((!md0 || !hasProv(p)) && !(p === 'gemini' && p === prov && running && info.models?.length)) return '';
-    const here = p === prov;
-    const runList = here && running && info.models && info.models.length ? info.models.filter(m => m.value !== 'default') : null;
-    const all = offered(p, runList || [...md0.models, ...md0.more]);
-    const main = all, more = [];
-    const plan = p === 'ollama' || p === 'gemini' ? null : (here && info && planById(info.accountId)) || useNext(p === 'claude' ? 'claude' : 'chatgpt');
-    const sub = inChat && !here ? p === 'ollama' || provNow() === 'ollama' ? 'starts a new chat there' : 'answers in this chat' : p === 'ollama' ? 'no plan limits' : plan ? `${plan.label} · ${plan.left}%` : '';
-    return `<div class="ph">${provName(p)}${sub ? ` · ${esc(sub)}` : ''}${here && defaultReplyModel(p) ? ` · default ${esc(modelLabel(p, defaultReplyModel(p)))}` : ''}</div>${main.map(m => item(p, m)).join('')}${more.length ? `<details class="pop-more"><summary>More ${provName(p)} models</summary>${more.map(m => item(p, m)).join('')}</details>` : ''}`;
-  };
-  const order = [prov, ...PROVS.map(x => x[0]).filter(p => p !== prov)];
-  // Who answers in this chat: it, its partner (the other assistant, in this same chat), all in turn, or all at once.
-  const crew = crewKindsLite();
-  const duoOk = inChat && prov !== 'ollama' && crew.length > 0;
-  const to = CV.to === 'partner' ? `partner:${partnerProv()}` : CV.to || 'chat';
-  const allName = crew.length > 1 ? 'All' : 'Both';
-  const who = duoOk ? `<div class="ph">Who answers</div><div class="who-seg">${[['chat', selfName()], ...crew.map(k => [`partner:${k}`, NAME_OF[k]]), ['both', allName], ['parallel', 'At once']].map(([v, l]) => `<button class="mm who-opt" data-v="to|${v}" role="menuitemradio" aria-checked="${to === v}" title="${v === 'parallel' ? `Everyone (${[selfName(), ...crew.map(k => NAME_OF[k])].join(', ')}) works on your message at the same time` : v === 'both' ? `${selfName()} answers, then ${crew.map(k => NAME_OF[k]).join(', then ')} picks it up` : v !== 'chat' ? `${l} answers in this chat, caught up on it first` : 'This chat, as usual'}">${esc(l)}</button>`).join('')}</div><hr>` : '';
-  // Fast (Codex): its priority tier, about twice as quick, using more of the plan.
-  const codexHere = inChat ? prov === 'codex' : (typeof NC !== 'undefined' && NC.who === 'codex');
-  const fastOn = running ? !!info.fast : !!COMP.fast;
-  const fast = codexHere ? `<button class="mm" data-v="fast|${fastOn ? 'off' : 'on'}" role="menuitemcheckbox" aria-checked="${fastOn}"><span class="mm-name">⚡ Fast</span><span class="mm-note">about 2x speed, uses more of the plan</span></button><hr>` : '';
-  pop(anchor, who + fast + order.map(group).filter(Boolean).join('<hr>'), raw => {
-    const [p, v] = raw.split('|');
+  if (!S.models) {
+    const view = S.view, id = CV.id;
+    loadModels().then(() => {
+      if (view !== S.view || (inChat && id !== CV.id)) return;
+      if (!S.models) return toast('Couldn’t load models. Try again.');
+      modelMenu(document.querySelector('[data-barmodel]') || anchor);
+    });
+    return toast('Reading the models…');
+  }
+  loadModels();
+  const cur = displayedModel(prov, !inChat, info);
+  const current = prov === 'gemini' ? gemSplit(cur).base : String(cur || '').replace(/\[1m\]$/, '');
+  const choices = new Map();
+  for (const [p] of PROVS) {
+    const running = p === prov ? info?.models || [] : [];
+    if ((!MD(p) || !hasProv(p)) && !running.length) continue;
+    for (const m of [...(MD(p) ? modelsFor(p) : []), ...running]) {
+      if (!m.value || m.value === 'default') continue;
+      const value = p === 'gemini' ? gemSplit(m.value).base : m.value;
+      const key = p + '|' + value;
+      if (choices.has(key)) continue;
+      const label = (p === 'gemini' ? gemPlain(m.label) : m.label) || prettyModel(value);
+      const checked = p === prov && (value === current || (p === 'claude' && !value.startsWith('claude-') && label === prettyModel(current)));
+      choices.set(key, { p, label, checked, note: m.note || '' });
+    }
+  }
+  const row = (key, m, name) => `<button class="mm" data-v="${esc(key)}" role="menuitemradio" aria-checked="${m.checked}" title="${esc(m.note)}"><span>${esc(name || m.label.replace(/:cloud$/, ''))}</span></button>`;
+  let html = '';
+  for (const [p, value, name] of MODEL_SHORTLIST) {
+    const key = p + '|' + value, m = choices.get(key);
+    if (!m) continue;
+    html += row(key, m, name);
+    choices.delete(key);
+  }
+  if (choices.size) {
+    let more = '', last;
+    for (const [key, m] of choices) {
+      if (m.p !== last) more += `<div class="ph">${esc(provName(m.p))}</div>`;
+      more += row(key, m);
+      last = m.p;
+    }
+    html += `${html ? '<hr>' : ''}<details class="pop-more"${html ? '' : ' open'}><summary>More models</summary>${more}</details>`;
+  }
+  if (!html) return toast('No models available. Check your plans and try again.');
+  if (prov === 'codex') {
+    const fastOn = info?.fast ?? !!COMP.fast;
+    html += `<hr><button class="mm" data-v="fast|${fastOn ? 'off' : 'on'}" role="menuitemcheckbox" aria-checked="${fastOn}" title="Faster replies use more of your plan">⚡ Fast</button>`;
+  }
+  pop(anchor, html, raw => {
+    let [p, v] = raw.split('|');
     if (p === 'fast') {
       const on = v === 'on';
       if (inChat) return wrap(changeReply)(prov, { fast: on });
       COMP.fast = on; paintBar(); if (S.view === 'newchat') paintNewChat(); toast(on ? 'Fast: on for this chat when it starts.' : 'Fast is off.'); return undefined;
     }
-    if (p === 'to') {
-      if (v !== 'both' && v !== 'parallel') return wrap(changeReply)(v === 'chat' ? provNow() : toKind(v));
-      CV.to = v; setTo(CV.id, v); paintBar(); return undefined;
-    }
+    if (p === 'gemini' && !gemSplit(v).level && gemLevels(v).length) v = gemId(v, prov === 'gemini' ? gemSplit(cur).level : 'high');
     if (inChat) {
       if (p !== provNow() && (p === 'ollama' || provNow() === 'ollama')) return continueElsewhere(p, v);
       return wrap(changeReply)(p, { model: v });
@@ -1526,6 +1575,12 @@ function continueElsewhere(p, model) {
 function effortMenu(anchor) {
   const prov = replyProv(), inChat = S.view === 'chat';
   const info = inChat ? replyTarget().info : null;
+  if (prov === 'gemini') {
+    const curModel = selectedReplyModel(prov, !inChat), { base, level } = gemSplit(curModel), levels = gemLevels(base);
+    if (!levels.length) return;
+    return pop(anchor, `<div class="ph">Effort · ${esc(modelLabel(prov, curModel))}</div>${levels.map(e => `<button data-v="${esc(e)}" role="menuitemradio" aria-checked="${e === level}">${esc(cap(e))}</button>`).join('')}`,
+      v => { const id = gemId(base, v); if (inChat) return wrap(changeReply)(prov, { model: id }); COMP.model = id; wrap(rememberModelChoice)(prov, id); return paintNewChat(); });
+  }
   const list = info && info.efforts && info.efforts.length ? info.efforts : effortsFor(prov);
   if (!list.length) return;
   const cur = info ? info.effort : prov === provNow() ? COMP.effort : null;
