@@ -322,7 +322,7 @@ document.addEventListener('click', e => {
   if ((b = el('[data-ncproject]'))) return pickProject(b, k => {
     // Quick runs in the folder of the project picked last (pick a project first to change it).
     if (k === '__quick__') NC.quick = true; else { NC.quick = false; NC.project = k; }
-    local.set('ncQuick', NC.quick); paintNewChat(); $('msgBox').focus();
+    local.set('ncQuick', NC.quick); applyNewProjectDefault(); paintNewChat(); $('msgBox').focus();
   }, { quick: true });
   if ((b = el('[data-ncwho]'))) return accountMenu(b);
   if ((b = el('[data-triage]'))) return startTriage();
