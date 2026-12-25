@@ -130,15 +130,16 @@ class ChatStream {
   fire(name, data) { for (const fn of this.on[name] || []) fn({ data }); }
   start() {
     if (this.closed || this.own) return;
-    if (Live.mux) { api('/api/chat/watch', { stream: Live.id, sub: this.sub, key: this.key, after: this.last }).catch(err => { if (err.status !== 409 && this.onerror) this.onerror(err); }); return; }
+    if (Live.mux) { api('/api/chat/watch', { stream: Live.id, sub: this.sub, key: this.key, after: this.last, lite: 1 }).catch(err => { if (err.status !== 409 && this.onerror) this.onerror(err); }); return; }
     if (!Live.direct) return;
-    this.own = new EventSource(`/api/chat/events?key=${encodeURIComponent(this.key)}&token=${TOKEN}&after=${this.last}`);
+    this.own = new EventSource(`/api/chat/events?key=${encodeURIComponent(this.key)}&token=${TOKEN}&after=${this.last}&lite=1`);
     for (const [name, fns] of Object.entries(this.on)) for (const fn of fns) this.own.addEventListener(name, fn);
     this.own.onerror = e => { if (this.onerror) this.onerror(e); };
   }
   close() {
     if (this.closed) return;
     this.closed = true; Live.subs.delete(this.sub);
+    this.onclose?.();
     if (this.own) this.own.close();
     else if (Live.mux) api('/api/chat/unwatch', { stream: Live.id, sub: this.sub }).catch(() => {});
   }

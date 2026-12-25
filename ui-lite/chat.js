@@ -233,7 +233,7 @@ function chatTitle() { const c = chatBy.get(CV.id); return c ? c.title : (CV.inf
 // catches up. Leaving a chat keeps it; the newest twelve are kept.
 const CHAT_CACHE = new Map();
 function cacheChat() {
-  if (!CV.id || CV.loading || CV.error || !CV.items.length) return;
+  if (!CV.id || CV.loading || CV.replaying || CV.error || !CV.items.length) return;
   CHAT_CACHE.delete(CV.id);
   CHAT_CACHE.set(CV.id, { items: CV.items.filter(x => !x.onTheWay), cursor: CV.cursor, at: Date.now() });
   while (CHAT_CACHE.size > 12) CHAT_CACHE.delete(CHAT_CACHE.keys().next().value);
@@ -273,7 +273,7 @@ async function openChatView(id, { key = null, provider = null, keepRead = false 
   try {
     let until = null;
     if (CV.key) { const info = await api('/api/chat/attach', { key: CV.key }); if (seq !== openSeq) return; CV.info = info; until = info.bufferFrom || info.startedAt || null; CV.provider = info.provider; }
-    const q = new URLSearchParams({ id, lite: '1' });
+    const q = new URLSearchParams({ id, page: '1', lite: '1' });
     if (until) q.set('until', until);
     if (['codex', 'gemini'].includes(CV.provider)) q.set('provider', CV.provider);
     const h = await api(`/api/chat/history?${q}`);
@@ -289,7 +289,7 @@ async function openChatView(id, { key = null, provider = null, keepRead = false 
   if (S.view !== 'chat' || CV.id !== id) return;
   // A running chat is painted once its stream has caught up (see listen), so the end of the
   // conversation doesn't vanish and then play back step by step.
-  if (CV.key) { listen(CV.key, { paint: true }); partnerFind(); } else paintChat();
+  if (CV.key) { listen(CV.key); partnerFind(); } else paintChat();
   paintQueue();
   // Anything queued while you were away goes once it's free.
   if (CV.queue.length) setTimeout(sendQueued, 1500);
@@ -310,17 +310,45 @@ async function loadEarlier() {
   if (sc) sc.scrollTop = sc.scrollHeight - before;
 }
 
-function listen(key, { paint = false } = {}) {
+// Each assistant replays its own stream. A slow connection or a second assistant can
+// still be sending history after the lead has finished. Paint once they have all caught up.
+function batchChatReplay(es) {
+  let timer, last;
+  const finish = () => {
+    clearTimeout(timer);
+    if (!CV.replaying?.delete(es) || CV.replaying.size) return;
+    CV.replaying = null;
+    if (es.closed) queueMicrotask(() => { if (!CV.replaying && !CV.loading) paintChat(); });
+    else paintChat();
+  };
+  // Recover if the completion marker never arrives, counting only time with no events.
+  const check = () => {
+    const left = 15000 - (Date.now() - last);
+    if (left > 0) timer = setTimeout(check, left);
+    else finish();
+  };
+  const begin = () => {
+    if (es.closed) return;
+    (CV.replaying ||= new Set()).add(es);
+    last = Date.now();
+    clearTimeout(timer);
+    timer = setTimeout(check, 15000);
+  };
+  es.addEventListener('hello', begin);
+  es.addEventListener('chat', () => { last = Date.now(); });
+  es.addEventListener('replayed', finish);
+  es.onclose = finish;
+  // If the connection itself stalls, show the history we already have. The
+  // hello event starts a fresh batch even if it arrives after this fallback.
+  (CV.replaying ||= new Set()).add(es);
+  timer = setTimeout(finish, 1000);
+}
+
+function listen(key) {
   if (CV.es) CV.es.close();
   const es = liveChat(key);
   CV.es = es; CV.lastEventAt = Date.now();
-  // On connecting, the stream first replays this run so far (its steps, the "working" line, the
-  // reply). That's taken in without painting and shown once at the end ("replayed"); before, opening
-  // a chat showed its reply, played the last turn back, then showed the reply again.
-  CV.replaying = es;
-  const caughtUp = () => { if (CV.replaying !== es) return; CV.replaying = null; if (paint) paintChat(); else { paintFeed(); paintBar(); } };
-  es.addEventListener('replayed', caughtUp);
-  setTimeout(caughtUp, 4000);
+  batchChatReplay(es);
   es.addEventListener('hello', e => { if (CV.es !== es) return; CV.lastEventAt = Date.now(); try { CV.info = JSON.parse(e.data); CV.busy = ['busy', 'waiting', 'starting'].includes(CV.info.state) || CV.sending; paintBar(); paintHead(); } catch { /* fine */ } });
   es.addEventListener('chat', e => { if (CV.es !== es) return; CV.lastEventAt = Date.now(); let ev; try { ev = JSON.parse(e.data); } catch { return; } onEvent(ev); });
 }
@@ -1769,7 +1797,7 @@ document.addEventListener('pointerover', e => {
     prefetching = id;
     try {
       const c = chatBy.get(id);
-      const q = new URLSearchParams({ id, lite: '1', ...(c && c.provider && c.provider !== 'claude' ? { provider: c.provider } : {}) });
+      const q = new URLSearchParams({ id, page: '1', lite: '1', ...(c && c.provider && c.provider !== 'claude' ? { provider: c.provider } : {}) });
       const h = await api(`/api/chat/history?${q}`);
       if (id !== CV.id) { CHAT_CACHE.delete(id); CHAT_CACHE.set(id, { items: h.items || [], cursor: h.cursor || null, at: Date.now() }); while (CHAT_CACHE.size > 12) CHAT_CACHE.delete(CHAT_CACHE.keys().next().value); }
     } catch { /* it loads when opened */ } finally { prefetching = null; }

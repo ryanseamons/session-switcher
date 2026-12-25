@@ -142,7 +142,7 @@ const organize = organizeLib.createOrganize({ dataDir: DATA_DIR, log });
 
 const clients = new Set();
 const streams = require('./lib/streams').createStreams();   // one live connection per window
-const { cleanId, boundedWrite } = require('./lib/streams');
+const { cleanId, boundedWrite, replayOf } = require('./lib/streams');
 function broadcast(type, data = {}) {
   const msg = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
   for (const res of clients) if (!boundedWrite(res, msg)) clients.delete(res);
@@ -1731,7 +1731,7 @@ async function handleApi(req, res, url, remote = false) {
     // Switcher Lite asks with lite=1: what each step printed is left out (Lite never shows it, and it's
     // most of the size: one chat's page was 4 MB, 3.9 of it tool output).
     const slim = h => { if (q.get('lite')) for (const it of (h && h.items) || []) for (const b of it.blocks || []) if (b.type === 'tool') delete b.result; return h; };
-    if (q.get('provider') === 'gemini' || (running && running.provider === 'gemini') || isGeminiId(id)) return send(res, 200, slim(gemini.history(id, q.get('until') || null)));
+    if (q.get('provider') === 'gemini' || (running && running.provider === 'gemini') || isGeminiId(id)) return send(res, 200, slim(await gemini.historyPage(id, q.get('until'), q.get('cursor'), q.has('page') || q.has('cursor'))));
     // Codex: by its id, or because the page says so (a brand-new thread isn't in Codex's list yet).
     if (isCodexId(id) || q.get('provider') === 'codex' || (running && running.provider === 'codex')) return send(res, 200, slim(await codex.history(id, q.get('cursor'), q.get('until') || null)));
     let file;
@@ -3435,7 +3435,7 @@ async function handleChat(req, res, url, body, c) {
     // A chat's events, over the window's one live connection (lib/streams.js).
     case '/api/chat/watch': {
       const chat = chats.get(body.key);
-      if (!streams.watch(cleanId(body.stream), cleanId(body.sub), chat, Number(body.after) || 0)) throw fail(409, 'That window isn’t connected.');
+      if (!streams.watch(cleanId(body.stream), cleanId(body.sub), chat, Number(body.after) || 0, !!body.lite)) throw fail(409, 'That window isn’t connected.');
       return send(res, 200, { ok: true });
     }
     case '/api/chat/unwatch': streams.unwatch(cleanId(body.stream), cleanId(body.sub)); return send(res, 200, { ok: true });
@@ -3681,7 +3681,7 @@ function chatEvents(req, res, url) {
   res.write('retry: 2000\n\n');
   const after = Math.max(Number(url.searchParams.get('after') || 0), Number(req.headers['last-event-id'] || 0) || 0);
   if (!boundedWrite(res, `event: hello\ndata: ${JSON.stringify(chat.info())}\n\n`)) return;
-  for (const ev of chat.buffer) if (ev.seq > after && !boundedWrite(res, `id: ${ev.seq}\nevent: chat\ndata: ${JSON.stringify(ev)}\n\n`)) return;
+  for (const ev of replayOf(chat, after, url.searchParams.has('lite'))) if (!boundedWrite(res, `id: ${ev.seq}\nevent: chat\ndata: ${JSON.stringify(ev)}\n\n`)) return;
   // The end of the replay, so a window opening both of a duo's chats can put the two in time order.
   if (!boundedWrite(res, 'event: replayed\ndata: {}\n\n')) return;
   chat.clients.add(res);
