@@ -36,9 +36,30 @@ function toBody(to) {
 
 // Where your messages go in this chat, remembered per chat on this device.
 const TO_KEY = 'lite-send-to';
-function toFor(id) { try { return (JSON.parse(localStorage.getItem(TO_KEY) || '{}')[String(id)]) || 'chat'; } catch { return 'chat'; } }
+// A personal installation can opt one project folder into Claude for new chats
+// and prototype follow-ups. Keep the original thread and its history in place.
+function prefersClaude(key) {
+  const folder = document.documentElement.dataset.claudeProject;
+  return !!folder && projBy.get(key)?.folder === folder;
+}
+function prototypePartner(id) {
+  const c = chatBy.get(id);
+  return c?.kind === 'prototype' && c.provider === 'codex' && !c.ollama && !c.auto && prefersClaude(c.project);
+}
+function toFor(id) {
+  let saved;
+  try { saved = JSON.parse(localStorage.getItem(TO_KEY) || '{}')[String(id)]; } catch { /* storage unavailable */ }
+  if (saved) return saved;
+  return prototypePartner(id) ? 'partner:claude' : 'chat';
+}
 function setTo(id, to) {
-  try { const m = JSON.parse(localStorage.getItem(TO_KEY) || '{}'); if (to === 'chat') delete m[String(id)]; else m[String(id)] = to; localStorage.setItem(TO_KEY, JSON.stringify(m)); } catch { /* fine */ }
+  try {
+    const m = JSON.parse(localStorage.getItem(TO_KEY) || '{}');
+    // An explicit return to the original assistant overrides the project preference.
+    if (to === 'chat' && !prototypePartner(id)) delete m[String(id)];
+    else m[String(id)] = to;
+    localStorage.setItem(TO_KEY, JSON.stringify(m));
+  } catch { /* storage unavailable */ }
 }
 
 function partnerReset() {

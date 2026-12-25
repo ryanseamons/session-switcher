@@ -1656,9 +1656,16 @@ function accountMenu(anchor) {
   });
 }
 const ncProjects = () => { const ps = projectsIn().filter(p => p.cwd && p.exists && !p.loose); return ps.length ? ps : S.projects.filter(p => p.cwd && p.exists && !p.archived && !p.loose && !tempFolder(p.cwd)).sort((a, b) => b.updated - a.updated); };
+function applyNewProjectDefault() {
+  if (!NC.quick && prefersClaude(NC.project) && !COMP.model && NC.who !== 'claude') {
+    NC.who = 'claude'; NC.account = null;
+    COMP.effort = null; COMP.perm = null; COMP.fast = null;
+  }
+}
 function newChatView() {
   const ps = ncProjects();
   if (!NC.project || !(projBy.get(NC.project) || {}).cwd) NC.project = (ps[0] || {}).key || null;
+  applyNewProjectDefault();
   return `<div class="newchat"><div class="nc-inner">
     <button class="iconbtn back" data-go="back" aria-label="Back">‹</button>
     <h1 class="nc-h">What should we work on?</h1>
