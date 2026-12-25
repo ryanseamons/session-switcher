@@ -139,6 +139,7 @@ class ChatStream {
   close() {
     if (this.closed) return;
     this.closed = true; Live.subs.delete(this.sub);
+    this.onclose?.();
     if (this.own) this.own.close();
     else if (Live.mux) api('/api/chat/unwatch', { stream: Live.id, sub: this.sub }).catch(() => {});
   }

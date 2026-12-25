@@ -1731,7 +1731,7 @@ async function handleApi(req, res, url, remote = false) {
     // Switcher Lite asks with lite=1: what each step printed is left out (Lite never shows it, and it's
     // most of the size: one chat's page was 4 MB, 3.9 of it tool output).
     const slim = h => { if (q.get('lite')) for (const it of (h && h.items) || []) for (const b of it.blocks || []) if (b.type === 'tool') delete b.result; return h; };
-    if (q.get('provider') === 'gemini' || (running && running.provider === 'gemini') || isGeminiId(id)) return send(res, 200, slim(gemini.history(id, q.get('until') || null)));
+    if (q.get('provider') === 'gemini' || (running && running.provider === 'gemini') || isGeminiId(id)) return send(res, 200, slim(await gemini.historyPage(id, q.get('until'), q.get('cursor'), q.has('page') || q.has('cursor'))));
     // Codex: by its id, or because the page says so (a brand-new thread isn't in Codex's list yet).
     if (isCodexId(id) || q.get('provider') === 'codex' || (running && running.provider === 'codex')) return send(res, 200, slim(await codex.history(id, q.get('cursor'), q.get('until') || null)));
     let file;

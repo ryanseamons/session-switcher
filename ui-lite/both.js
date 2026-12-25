@@ -61,6 +61,7 @@ function partnerListen(key, prov) {
   const name = () => NAME_OF[me.prov];
   const es = liveChat(key);
   me.es = es;
+  batchChatReplay(es);
   es.addEventListener('hello', e => {
     if (PARTNERS.get(key) !== me) return;
     try { me.info = JSON.parse(e.data); me.busy = ['busy', 'waiting', 'starting'].includes(me.info.state); rememberModels(me.prov, me.info); paintBar(); } catch { /* next event */ }
